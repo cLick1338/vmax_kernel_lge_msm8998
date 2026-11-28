@@ -659,13 +659,38 @@ static int sync_fill_pt_info(struct fence *fence, void *data, int size)
 	return info->len;
 }
 
+static int sync_fence_fill_info(struct sync_fence *fence,
+				struct sync_fence_info_data *data, __u32 size)
+{
+	__u32 len = sizeof(struct sync_fence_info_data);
+	int ret, i;
+
+	strlcpy(data->name, fence->name, sizeof(data->name));
+	data->status = atomic_read(&fence->status);
+	if (data->status >= 0)
+		data->status = !data->status;
+
+	for (i = 0; i < fence->num_fences; ++i) {
+		struct fence *pt = fence->cbs[i].sync_pt;
+
+		ret = sync_fill_pt_info(pt, (u8 *)data + len, size - len);
+		if (ret < 0)
+			return ret;
+
+		len += ret;
+	}
+
+	data->len = len;
+	return len;
+}
+
 static long sync_fence_ioctl_fence_info(struct sync_fence *fence,
 					unsigned long arg)
 {
-	struct sync_fence_info_data *data;
-	__u32 size;
-	__u32 len = 0;
-	int ret, i;
+	u8 stack_buf[384] __aligned(sizeof(long));
+	struct sync_fence_info_data *data = (void *)stack_buf;
+	__u32 size, buf_size;
+	int ret;
 
 	if (copy_from_user(&size, (void __user *)arg, sizeof(size)))
 		return -EFAULT;
@@ -676,37 +701,28 @@ static long sync_fence_ioctl_fence_info(struct sync_fence *fence,
 	if (size > 4096)
 		size = 4096;
 
-	data = kzalloc(size, GFP_KERNEL);
-	if (data == NULL)
-		return -ENOMEM;
-
-	strlcpy(data->name, fence->name, sizeof(data->name));
-	data->status = atomic_read(&fence->status);
-	if (data->status >= 0)
-		data->status = !data->status;
-
-	len = sizeof(struct sync_fence_info_data);
-
-	for (i = 0; i < fence->num_fences; ++i) {
-		struct fence *pt = fence->cbs[i].sync_pt;
-
-		ret = sync_fill_pt_info(pt, (u8 *)data + len, size - len);
-
-		if (ret < 0)
-			goto out;
-
-		len += ret;
+	// zeroed stack buffer first, heap fallback if too small
+	buf_size = min_t(__u32, size, sizeof(stack_buf));
+	memset(stack_buf, 0, buf_size);
+	ret = sync_fence_fill_info(fence, data, buf_size);
+	if (ret == -ENOMEM && size > buf_size) {
+		data = kzalloc(size, GFP_KERNEL);
+		if (data == NULL)
+			return -ENOMEM;
+		ret = sync_fence_fill_info(fence, data, size);
 	}
 
-	data->len = len;
+	if (ret < 0)
+		goto out;
 
-	if (copy_to_user((void __user *)arg, data, len))
+	if (copy_to_user((void __user *)arg, data, ret))
 		ret = -EFAULT;
 	else
 		ret = 0;
 
 out:
-	kfree(data);
+	if ((u8 *)data != stack_buf)
+		kfree(data);
 
 	return ret;
 }
