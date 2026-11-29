@@ -14,6 +14,7 @@
 #include <linux/oom.h>
 #include <linux/rcupdate.h>
 #include <linux/export.h>
+#include <linux/moduleparam.h>
 #include <linux/bug.h>
 #include <linux/kthread.h>
 #include <linux/stop_machine.h>
@@ -687,6 +688,10 @@ void __weak arch_enable_nonboot_cpus_end(void)
 {
 }
 
+/* resume-path cpu online uevents: sysfs genfs labels are applied on create, so only listeners wake */
+static bool cpu_resume_uevent;
+core_param(cpu_resume_uevent, cpu_resume_uevent, bool, 0644);
+
 void enable_nonboot_cpus(void)
 {
 	int cpu, error;
@@ -708,6 +713,8 @@ void enable_nonboot_cpus(void)
 		trace_suspend_resume(TPS("CPU_ON"), cpu, false);
 		if (!error) {
 			pr_debug("CPU%d is up\n", cpu);
+			if (!cpu_resume_uevent)
+				continue;
 			cpu_device = get_cpu_device(cpu);
 			if (!cpu_device)
 				pr_err("%s: failed to get cpu%d device\n",
