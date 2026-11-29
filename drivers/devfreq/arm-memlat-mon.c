@@ -79,12 +79,10 @@ static unsigned long compute_freq(struct memlat_hwmon_data *hw_data,
 }
 
 #define MAX_COUNT_LIM 0xFFFFFFFFFFFFFFFF
-static inline unsigned long read_event(struct event_data *event)
+static inline unsigned long event_delta(struct event_data *event, u64 total)
 {
 	unsigned long ev_count;
-	u64 total, enabled, running;
 
-	total = perf_event_read_value(event->pevent, &enabled, &running);
 	if (total >= event->prev_count)
 		ev_count = total - event->prev_count;
 	else
@@ -95,26 +93,53 @@ static inline unsigned long read_event(struct event_data *event)
 	return ev_count;
 }
 
+static DEFINE_PER_CPU(bool, memlat_cpu_idle);
+
+struct read_req {
+	struct memlat_hwmon_data *hw_data;
+	u64 total[NUM_EVENTS];
+};
+
+//Runs on the target CPU: one IPI for all events instead of one per event
+static void read_local_events(void *info)
+{
+	struct read_req *req = info;
+	int i;
+
+	for (i = 0; i < NUM_EVENTS; i++)
+		req->total[i] =
+			perf_event_read_local(req->hw_data->events[i].pevent);
+}
+
 static void read_perf_counters(int cpu, struct cpu_grp_info *cpu_grp)
 {
-	int cpu_idx;
+	int cpu_idx, i;
 	struct memlat_hwmon_data *hw_data = &per_cpu(pm_data, cpu);
 	struct memlat_hwmon *hw = &cpu_grp->hw;
-	unsigned long cyc_cnt;
+	struct read_req req = { .hw_data = hw_data };
+	u64 enabled, running;
 
 	if (hw_data->init_pending)
 		return;
 
+	//Idle CPUs: exclude_idle counts were flushed at idle entry, perf core skips the IPI
+	if (per_cpu(memlat_cpu_idle, cpu) || cpu_isolated(cpu) ||
+	    smp_call_function_single(cpu, read_local_events, &req, 1)) {
+		for (i = 0; i < NUM_EVENTS; i++)
+			req.total[i] = perf_event_read_value(
+				hw_data->events[i].pevent, &enabled, &running);
+	}
+
 	cpu_idx = cpu - cpumask_first(&cpu_grp->cpus);
 
 	hw->core_stats[cpu_idx].inst_count =
-			read_event(&hw_data->events[INST_IDX]);
+			event_delta(&hw_data->events[INST_IDX], req.total[INST_IDX]);
 
 	hw->core_stats[cpu_idx].mem_count =
-			read_event(&hw_data->events[L2DM_IDX]);
+			event_delta(&hw_data->events[L2DM_IDX], req.total[L2DM_IDX]);
 
-	cyc_cnt = read_event(&hw_data->events[CYC_IDX]);
-	hw->core_stats[cpu_idx].freq = compute_freq(hw_data, cyc_cnt);
+	hw->core_stats[cpu_idx].freq = compute_freq(hw_data,
+			event_delta(&hw_data->events[CYC_IDX], req.total[CYC_IDX]));
 }
 
 static unsigned long get_cnt(struct memlat_hwmon *hw)
@@ -356,8 +381,26 @@ static struct platform_driver arm_memlat_mon_driver = {
 	},
 };
 
+static int memlat_idle_notif(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	if (action == IDLE_START)
+		__this_cpu_write(memlat_cpu_idle, true);
+	else if (action == IDLE_END)
+		__this_cpu_write(memlat_cpu_idle, false);
+
+	return NOTIFY_OK;
+}
+
+//Lowest priority: runs after the armv8 PMU flushes exclude_idle counts at idle entry
+static struct notifier_block memlat_idle_nb = {
+	.notifier_call = memlat_idle_notif,
+	.priority = INT_MIN,
+};
+
 static int __init arm_memlat_mon_init(void)
 {
+	idle_notifier_register(&memlat_idle_nb);
 	return platform_driver_register(&arm_memlat_mon_driver);
 }
 module_init(arm_memlat_mon_init);
