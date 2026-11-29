@@ -173,6 +173,12 @@ static int get_batt_temp_current(struct fg_chip *chip)
 	if (!chip || !chip->batt_psy || !chip->usb_psy)
 		return 0;
 
+	/* charge-disable vote (charge limit): status and fcc stay set, but no current flows */
+	if (!power_supply_get_property(chip->batt_psy,
+			POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED, &val)
+				&& !val.intval)
+		goto no_current;
+
 	if (!power_supply_get_property(chip->batt_psy,
 			POWER_SUPPLY_PROP_STATUS, &val)
 				&& val.intval == POWER_SUPPLY_STATUS_CHARGING) {
@@ -210,6 +216,7 @@ static int get_batt_temp_current(struct fg_chip *chip)
 		}
 	}
 
+no_current:
 	ichg = 0;
 
 out:
