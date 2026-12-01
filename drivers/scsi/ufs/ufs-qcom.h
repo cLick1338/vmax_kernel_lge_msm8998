@@ -289,7 +289,7 @@ enum ufs_qcom_pm_qos_state {
 struct ufs_qcom_pm_qos_cpu_group {
 	struct pm_qos_request req;
 	struct work_struct vote_work;
-	struct work_struct unvote_work;
+	struct delayed_work unvote_work;
 	struct ufs_qcom_host *host;
 	enum ufs_qcom_pm_qos_state state;
 	s32 latency_us;
@@ -311,9 +311,13 @@ struct ufs_qcom_pm_qos {
 	struct ufs_qcom_pm_qos_cpu_group *groups;
 	struct device_attribute enable_attr;
 	struct device_attribute latency_attr;
+	struct device_attribute hold_attr;
+	struct device_attribute submitter_attr;
 	struct workqueue_struct *workq;
 	int num_groups;
 	int default_cpu;
+	u32 hold_us; //Vmax: unvote delay
+	bool submitter; //Vmax: also vote on the submitting CPU
 	bool is_enabled;
 };
 

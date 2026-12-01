@@ -38,6 +38,7 @@
 #define MAX_PROP_SIZE		   32
 #define VDDP_REF_CLK_MIN_UV        1200000
 #define VDDP_REF_CLK_MAX_UV        1200000
+#define UFS_QCOM_PM_QOS_HOLD_US	3000 //Vmax: keep votes across short gaps
 
 #define UFS_QCOM_DEFAULT_DBG_PRINT_EN	\
 	(UFS_QCOM_DBG_PRINT_REGS_EN | UFS_QCOM_DBG_PRINT_TEST_BUS_EN)
@@ -1623,10 +1624,42 @@ out:
 }
 
 #ifdef CONFIG_SMP /* CONFIG_SMP */
-//Vmax: single IRQ-affine group
-static int ufs_qcom_cpu_to_group(struct ufs_qcom_host *host, int cpu)
+//Vmax: group 0 follows the UFS IRQ, group 1 + n is submitting CPU n
+static struct ufs_qcom_pm_qos_cpu_group *ufs_qcom_cpu_group(
+	struct ufs_qcom_host *host, int cpu)
 {
-	return 0;
+	if (cpu < 0 || cpu + 1 >= host->pm_qos.num_groups)
+		return NULL;
+	return &host->pm_qos.groups[cpu + 1];
+}
+
+/* hba->host->host_lock is assumed to be held by caller */
+static void ufs_qcom_pm_qos_get(struct ufs_qcom_host *host,
+	struct ufs_qcom_pm_qos_cpu_group *group)
+{
+	group->active_reqs++;
+	//Vmax: unvote not started yet, so the vote is still applied
+	if (group->state == PM_QOS_REQ_UNVOTE &&
+			cancel_delayed_work(&group->unvote_work)) {
+		group->state = PM_QOS_VOTED;
+		return;
+	}
+	if (group->state != PM_QOS_REQ_VOTE &&
+			group->state != PM_QOS_VOTED) {
+		group->state = PM_QOS_REQ_VOTE;
+		queue_work(host->pm_qos.workq, &group->vote_work);
+	}
+}
+
+/* hba->host->host_lock is assumed to be held by caller */
+static void ufs_qcom_pm_qos_put(struct ufs_qcom_host *host,
+	struct ufs_qcom_pm_qos_cpu_group *group)
+{
+	if (group->active_reqs <= 0 || --group->active_reqs)
+		return;
+	group->state = PM_QOS_REQ_UNVOTE;
+	mod_delayed_work(host->pm_qos.workq, &group->unvote_work,
+		usecs_to_jiffies(host->pm_qos.hold_us));
 }
 
 static void ufs_qcom_pm_qos_req_start(struct ufs_hba *hba, struct request *req)
@@ -1642,18 +1675,14 @@ static void ufs_qcom_pm_qos_req_start(struct ufs_hba *hba, struct request *req)
 	if (!host->pm_qos.groups)
 		return;
 
-	group = &host->pm_qos.groups[ufs_qcom_cpu_to_group(host, req->cpu)];
-
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	if (!host->pm_qos.is_enabled)
 		goto out;
 
-	group->active_reqs++;
-	if (group->state != PM_QOS_REQ_VOTE &&
-			group->state != PM_QOS_VOTED) {
-		group->state = PM_QOS_REQ_VOTE;
-		queue_work(host->pm_qos.workq, &group->vote_work);
-	}
+	ufs_qcom_pm_qos_get(host, &host->pm_qos.groups[0]);
+	group = ufs_qcom_cpu_group(host, req->cpu);
+	if (group && host->pm_qos.submitter)
+		ufs_qcom_pm_qos_get(host, group);
 out:
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 }
@@ -1666,12 +1695,11 @@ static void __ufs_qcom_pm_qos_req_end(struct ufs_qcom_host *host, int req_cpu)
 	if (!host->pm_qos.groups || !host->pm_qos.is_enabled)
 		return;
 
-	group = &host->pm_qos.groups[ufs_qcom_cpu_to_group(host, req_cpu)];
-
-	if (--group->active_reqs)
-		return;
-	group->state = PM_QOS_REQ_UNVOTE;
-	queue_work(host->pm_qos.workq, &group->unvote_work);
+	ufs_qcom_pm_qos_put(host, &host->pm_qos.groups[0]);
+	//Vmax: unconditional, so toggling submitter mid-flight stays balanced
+	group = ufs_qcom_cpu_group(host, req_cpu);
+	if (group)
+		ufs_qcom_pm_qos_put(host, group);
 }
 
 static void ufs_qcom_pm_qos_req_end(struct ufs_hba *hba, struct request *req,
@@ -1698,12 +1726,14 @@ static void ufs_qcom_pm_qos_vote_work(struct work_struct *work)
 
 	spin_lock_irqsave(host->hba->host->host_lock, flags);
 
-	if (!host->pm_qos.is_enabled || !group->active_reqs) {
+	//Vmax: apply even if the requests already ended, the queued unvote drops it
+	if (!host->pm_qos.is_enabled || group->state == PM_QOS_UNVOTED) {
 		spin_unlock_irqrestore(host->hba->host->host_lock, flags);
 		return;
 	}
 
-	group->state = PM_QOS_VOTED;
+	if (group->state == PM_QOS_REQ_VOTE)
+		group->state = PM_QOS_VOTED;
 	spin_unlock_irqrestore(host->hba->host->host_lock, flags);
 
 	//Vmax: added on first vote, once the IRQ is started and has an effective CPU
@@ -1716,8 +1746,9 @@ static void ufs_qcom_pm_qos_vote_work(struct work_struct *work)
 
 static void ufs_qcom_pm_qos_unvote_work(struct work_struct *work)
 {
-	struct ufs_qcom_pm_qos_cpu_group *group = container_of(work,
-		struct ufs_qcom_pm_qos_cpu_group, unvote_work);
+	struct ufs_qcom_pm_qos_cpu_group *group = container_of(
+		to_delayed_work(work), struct ufs_qcom_pm_qos_cpu_group,
+		unvote_work);
 	struct ufs_qcom_host *host = group->host;
 	unsigned long flags;
 
@@ -1778,7 +1809,8 @@ static ssize_t ufs_qcom_pm_qos_enable_store(struct device *dev,
 	if (!enable)
 		for (i = 0; i < host->pm_qos.num_groups; i++) {
 			cancel_work_sync(&host->pm_qos.groups[i].vote_work);
-			cancel_work_sync(&host->pm_qos.groups[i].unvote_work);
+			cancel_delayed_work_sync(
+				&host->pm_qos.groups[i].unvote_work);
 			spin_lock_irqsave(hba->host->host_lock, flags);
 			host->pm_qos.groups[i].state = PM_QOS_UNVOTED;
 			host->pm_qos.groups[i].active_reqs = 0;
@@ -1853,6 +1885,66 @@ static ssize_t ufs_qcom_pm_qos_latency_store(struct device *dev,
 	return count;
 }
 
+//Vmax: runtime knobs for A/B testing the vote policy
+static ssize_t ufs_qcom_pm_qos_hold_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+
+	return snprintf(buf, PAGE_SIZE, "%u\n", host->pm_qos.hold_us);
+}
+
+static ssize_t ufs_qcom_pm_qos_hold_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	u32 value;
+
+	if (kstrtou32(buf, 0, &value) || value > 100000)
+		return -EINVAL;
+	WRITE_ONCE(host->pm_qos.hold_us, value);
+	return count;
+}
+
+static ssize_t ufs_qcom_pm_qos_submitter_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+
+	return snprintf(buf, PAGE_SIZE, "%d\n", host->pm_qos.submitter);
+}
+
+static ssize_t ufs_qcom_pm_qos_submitter_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	u32 value;
+
+	if (kstrtou32(buf, 0, &value))
+		return -EINVAL;
+	WRITE_ONCE(host->pm_qos.submitter, !!value);
+	return count;
+}
+
+static void ufs_qcom_pm_qos_add_attr(struct ufs_qcom_host *host,
+	struct device_attribute *attr, const char *name,
+	ssize_t (*show)(struct device *, struct device_attribute *, char *),
+	ssize_t (*store)(struct device *, struct device_attribute *,
+		const char *, size_t))
+{
+	attr->show = show;
+	attr->store = store;
+	sysfs_attr_init(&attr->attr);
+	attr->attr.name = name;
+	attr->attr.mode = S_IRUGO | S_IWUSR;
+	if (device_create_file(host->hba->var->dev, attr))
+		dev_dbg(host->hba->dev, "Failed to create sysfs for %s\n", name);
+}
+
 static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 {
 	struct device_node *node = host->hba->dev->of_node;
@@ -1879,54 +1971,66 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 		goto no_pm_qos;
 	}
 
-	host->pm_qos.num_groups = num_groups;
+	//Vmax: group 0 follows the UFS IRQ, groups 1..n are single submitting CPUs
+	host->pm_qos.num_groups = 1 + nr_cpu_ids;
 	host->pm_qos.groups = kcalloc(host->pm_qos.num_groups,
 			sizeof(struct ufs_qcom_pm_qos_cpu_group), GFP_KERNEL);
 	if (!host->pm_qos.groups)
 		return -ENOMEM;
 
-	for (i = 0; i < host->pm_qos.num_groups; i++) {
-		u32 mask;
+	host->pm_qos.groups[0].latency_us = S32_MAX;
+	for (i = 0; i < num_groups; i++) {
+		cpumask_t cpus;
+		u32 mask, latency;
+		int cpu;
 
 		ret = of_property_read_u32_index(node, "qcom,pm-qos-cpu-groups",
 			i, &mask);
 		if (ret)
 			goto free_groups;
-		host->pm_qos.groups[i].mask.bits[0] = mask;
-		if (!cpumask_subset(&host->pm_qos.groups[i].mask,
-			cpu_possible_mask)) {
+		cpumask_clear(&cpus);
+		cpus.bits[0] = mask;
+		if (!cpumask_subset(&cpus, cpu_possible_mask)) {
 			dev_err(host->hba->dev, "%s: invalid mask 0x%x for cpu group\n",
 				__func__, mask);
 			goto free_groups;
 		}
 
 		ret = of_property_read_u32_index(node,
-			"qcom,pm-qos-cpu-group-latency-us", i,
-			&host->pm_qos.groups[i].latency_us);
+			"qcom,pm-qos-cpu-group-latency-us", i, &latency);
 		if (ret)
 			goto free_groups;
 
-		//Vmax: fold all groups into group 0 (lowest latency wins)
-		if (i) {
-			cpumask_or(&host->pm_qos.groups[0].mask,
-				&host->pm_qos.groups[0].mask,
-				&host->pm_qos.groups[i].mask);
-			host->pm_qos.groups[0].latency_us = min(
-				host->pm_qos.groups[0].latency_us,
-				host->pm_qos.groups[i].latency_us);
-		}
+		for_each_cpu(cpu, &cpus)
+			host->pm_qos.groups[1 + cpu].latency_us = latency;
+		cpumask_or(&host->pm_qos.groups[0].mask,
+			&host->pm_qos.groups[0].mask, &cpus);
+		host->pm_qos.groups[0].latency_us = min_t(s32,
+			host->pm_qos.groups[0].latency_us, latency);
 	}
 
-	//Vmax: vote only on the CPU servicing the UFS IRQ (Sultan Alsawaf)
-	host->pm_qos.num_groups = 1;
-	host->pm_qos.groups[0].req.type = PM_QOS_REQ_AFFINE_IRQ;
-	host->pm_qos.groups[0].req.irq = host->hba->irq;
-	host->pm_qos.groups[0].state = PM_QOS_UNVOTED;
-	host->pm_qos.groups[0].active_reqs = 0;
-	host->pm_qos.groups[0].host = host;
-	INIT_WORK(&host->pm_qos.groups[0].vote_work, ufs_qcom_pm_qos_vote_work);
-	INIT_WORK(&host->pm_qos.groups[0].unvote_work,
-		ufs_qcom_pm_qos_unvote_work);
+	for (i = 0; i < host->pm_qos.num_groups; i++) {
+		struct ufs_qcom_pm_qos_cpu_group *group = &host->pm_qos.groups[i];
+
+		if (i) {
+			cpumask_copy(&group->mask, cpumask_of(i - 1));
+			cpumask_copy(&group->req.cpus_affine, &group->mask);
+			group->req.type = PM_QOS_REQ_AFFINE_CORES;
+			if (!group->latency_us)
+				group->latency_us =
+					host->pm_qos.groups[0].latency_us;
+		} else {
+			group->req.type = PM_QOS_REQ_AFFINE_IRQ;
+			group->req.irq = host->hba->irq;
+		}
+		group->state = PM_QOS_UNVOTED;
+		group->host = host;
+		INIT_WORK(&group->vote_work, ufs_qcom_pm_qos_vote_work);
+		INIT_DELAYED_WORK(&group->unvote_work,
+			ufs_qcom_pm_qos_unvote_work);
+	}
+	host->pm_qos.hold_us = UFS_QCOM_PM_QOS_HOLD_US;
+	host->pm_qos.submitter = true;
 
 	ret = of_property_read_u32(node, "qcom,pm-qos-default-cpu",
 		&host->pm_qos.default_cpu);
@@ -1978,6 +2082,13 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 	if (device_create_file(host->hba->var->dev, attr))
 		dev_dbg(host->hba->dev, "Failed to create sysfs for pm_qos enable\n");
 
+	ufs_qcom_pm_qos_add_attr(host, &host->pm_qos.hold_attr,
+		"pm_qos_hold_us", ufs_qcom_pm_qos_hold_show,
+		ufs_qcom_pm_qos_hold_store);
+	ufs_qcom_pm_qos_add_attr(host, &host->pm_qos.submitter_attr,
+		"pm_qos_submitter", ufs_qcom_pm_qos_submitter_show,
+		ufs_qcom_pm_qos_submitter_store);
+
 	host->pm_qos.is_enabled = true;
 
 	return 0;
@@ -1997,7 +2108,7 @@ static void ufs_qcom_pm_qos_suspend(struct ufs_qcom_host *host)
 		return;
 
 	for (i = 0; i < host->pm_qos.num_groups; i++)
-		flush_work(&host->pm_qos.groups[i].unvote_work);
+		flush_delayed_work(&host->pm_qos.groups[i].unvote_work);
 }
 
 static void ufs_qcom_pm_qos_remove(struct ufs_qcom_host *host)
@@ -2007,6 +2118,8 @@ static void ufs_qcom_pm_qos_remove(struct ufs_qcom_host *host)
 	if (!host->pm_qos.groups)
 		return;
 
+	for (i = 0; i < host->pm_qos.num_groups; i++)
+		cancel_delayed_work_sync(&host->pm_qos.groups[i].unvote_work);
 	destroy_workqueue(host->pm_qos.workq);
 	for (i = 0; i < host->pm_qos.num_groups; i++)
 		if (pm_qos_request_active(&host->pm_qos.groups[i].req))
