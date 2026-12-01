@@ -38,8 +38,6 @@
 #define MAX_PROP_SIZE		   32
 #define VDDP_REF_CLK_MIN_UV        1200000
 #define VDDP_REF_CLK_MAX_UV        1200000
-/* TODO: further tuning for this parameter may be required */
-#define UFS_QCOM_PM_QOS_UNVOTE_TIMEOUT_US	(10000) /* microseconds */
 
 #define UFS_QCOM_DEFAULT_DBG_PRINT_EN	\
 	(UFS_QCOM_DBG_PRINT_REGS_EN | UFS_QCOM_DBG_PRINT_TEST_BUS_EN)
@@ -1625,16 +1623,10 @@ out:
 }
 
 #ifdef CONFIG_SMP /* CONFIG_SMP */
+//Vmax: single IRQ-affine group
 static int ufs_qcom_cpu_to_group(struct ufs_qcom_host *host, int cpu)
 {
-	int i;
-
-	if (cpu >= 0 && cpu < num_possible_cpus())
-		for (i = 0; i < host->pm_qos.num_groups; i++)
-			if (cpumask_test_cpu(cpu, &host->pm_qos.groups[i].mask))
-				return i;
-
-	return host->pm_qos.default_cpu;
+	return 0;
 }
 
 static void ufs_qcom_pm_qos_req_start(struct ufs_hba *hba, struct request *req)
@@ -1714,7 +1706,12 @@ static void ufs_qcom_pm_qos_vote_work(struct work_struct *work)
 	group->state = PM_QOS_VOTED;
 	spin_unlock_irqrestore(host->hba->host->host_lock, flags);
 
-	pm_qos_update_request(&group->req, group->latency_us);
+	//Vmax: added on first vote, once the IRQ is started and has an effective CPU
+	if (!pm_qos_request_active(&group->req))
+		pm_qos_add_request(&group->req, PM_QOS_CPU_DMA_LATENCY,
+			group->latency_us);
+	else
+		pm_qos_update_request(&group->req, group->latency_us);
 }
 
 static void ufs_qcom_pm_qos_unvote_work(struct work_struct *work)
@@ -1738,8 +1735,8 @@ static void ufs_qcom_pm_qos_unvote_work(struct work_struct *work)
 	group->state = PM_QOS_UNVOTED;
 	spin_unlock_irqrestore(host->hba->host->host_lock, flags);
 
-	pm_qos_update_request_timeout(&group->req,
-		group->latency_us, UFS_QCOM_PM_QOS_UNVOTE_TIMEOUT_US);
+	if (pm_qos_request_active(&group->req))
+		pm_qos_update_request(&group->req, PM_QOS_DEFAULT_VALUE);
 }
 
 static ssize_t ufs_qcom_pm_qos_enable_show(struct device *dev,
@@ -1786,8 +1783,10 @@ static ssize_t ufs_qcom_pm_qos_enable_store(struct device *dev,
 			host->pm_qos.groups[i].state = PM_QOS_UNVOTED;
 			host->pm_qos.groups[i].active_reqs = 0;
 			spin_unlock_irqrestore(hba->host->host_lock, flags);
-			pm_qos_update_request(&host->pm_qos.groups[i].req,
-				PM_QOS_DEFAULT_VALUE);
+			if (pm_qos_request_active(&host->pm_qos.groups[i].req))
+				pm_qos_update_request(
+					&host->pm_qos.groups[i].req,
+					PM_QOS_DEFAULT_VALUE);
 		}
 
 	return count;
@@ -1907,18 +1906,27 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 		if (ret)
 			goto free_groups;
 
-		host->pm_qos.groups[i].req.type = PM_QOS_REQ_AFFINE_CORES;
-		host->pm_qos.groups[i].req.cpus_affine =
-			host->pm_qos.groups[i].mask;
-		host->pm_qos.groups[i].state = PM_QOS_UNVOTED;
-		host->pm_qos.groups[i].active_reqs = 0;
-		host->pm_qos.groups[i].host = host;
-
-		INIT_WORK(&host->pm_qos.groups[i].vote_work,
-			ufs_qcom_pm_qos_vote_work);
-		INIT_WORK(&host->pm_qos.groups[i].unvote_work,
-			ufs_qcom_pm_qos_unvote_work);
+		//Vmax: fold all groups into group 0 (lowest latency wins)
+		if (i) {
+			cpumask_or(&host->pm_qos.groups[0].mask,
+				&host->pm_qos.groups[0].mask,
+				&host->pm_qos.groups[i].mask);
+			host->pm_qos.groups[0].latency_us = min(
+				host->pm_qos.groups[0].latency_us,
+				host->pm_qos.groups[i].latency_us);
+		}
 	}
+
+	//Vmax: vote only on the CPU servicing the UFS IRQ (Sultan Alsawaf)
+	host->pm_qos.num_groups = 1;
+	host->pm_qos.groups[0].req.type = PM_QOS_REQ_AFFINE_IRQ;
+	host->pm_qos.groups[0].req.irq = host->hba->irq;
+	host->pm_qos.groups[0].state = PM_QOS_UNVOTED;
+	host->pm_qos.groups[0].active_reqs = 0;
+	host->pm_qos.groups[0].host = host;
+	INIT_WORK(&host->pm_qos.groups[0].vote_work, ufs_qcom_pm_qos_vote_work);
+	INIT_WORK(&host->pm_qos.groups[0].unvote_work,
+		ufs_qcom_pm_qos_unvote_work);
 
 	ret = of_property_read_u32(node, "qcom,pm-qos-default-cpu",
 		&host->pm_qos.default_cpu);
@@ -1949,11 +1957,6 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 		ret = -ENOMEM;
 		goto free_groups;
 	}
-
-	/* Initialization was ok, add all PM QoS requests */
-	for (i = 0; i < host->pm_qos.num_groups; i++)
-		pm_qos_add_request(&host->pm_qos.groups[i].req,
-			PM_QOS_CPU_DMA_LATENCY, PM_QOS_DEFAULT_VALUE);
 
 	/* PM QoS latency sys-fs attribute */
 	attr = &host->pm_qos.latency_attr;
@@ -2004,9 +2007,10 @@ static void ufs_qcom_pm_qos_remove(struct ufs_qcom_host *host)
 	if (!host->pm_qos.groups)
 		return;
 
-	for (i = 0; i < host->pm_qos.num_groups; i++)
-		pm_qos_remove_request(&host->pm_qos.groups[i].req);
 	destroy_workqueue(host->pm_qos.workq);
+	for (i = 0; i < host->pm_qos.num_groups; i++)
+		if (pm_qos_request_active(&host->pm_qos.groups[i].req))
+			pm_qos_remove_request(&host->pm_qos.groups[i].req);
 
 	kfree(host->pm_qos.groups);
 	host->pm_qos.groups = NULL;
