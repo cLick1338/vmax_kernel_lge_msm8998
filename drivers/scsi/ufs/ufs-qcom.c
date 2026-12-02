@@ -1773,7 +1773,7 @@ static void ufs_qcom_pm_qos_unvote_work(struct work_struct *work)
 static ssize_t ufs_qcom_pm_qos_enable_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	return snprintf(buf, PAGE_SIZE, "%d\n", host->pm_qos.is_enabled);
@@ -1782,7 +1782,7 @@ static ssize_t ufs_qcom_pm_qos_enable_show(struct device *dev,
 static ssize_t ufs_qcom_pm_qos_enable_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	unsigned long value;
 	unsigned long flags;
@@ -1827,7 +1827,7 @@ static ssize_t ufs_qcom_pm_qos_enable_store(struct device *dev,
 static ssize_t ufs_qcom_pm_qos_latency_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int ret;
 	int i;
@@ -1850,7 +1850,7 @@ static ssize_t ufs_qcom_pm_qos_latency_show(struct device *dev,
 static ssize_t ufs_qcom_pm_qos_latency_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	unsigned long value;
 	unsigned long flags;
@@ -1889,7 +1889,7 @@ static ssize_t ufs_qcom_pm_qos_latency_store(struct device *dev,
 static ssize_t ufs_qcom_pm_qos_hold_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	return snprintf(buf, PAGE_SIZE, "%u\n", host->pm_qos.hold_us);
@@ -1898,7 +1898,7 @@ static ssize_t ufs_qcom_pm_qos_hold_show(struct device *dev,
 static ssize_t ufs_qcom_pm_qos_hold_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	u32 value;
 
@@ -1911,7 +1911,7 @@ static ssize_t ufs_qcom_pm_qos_hold_store(struct device *dev,
 static ssize_t ufs_qcom_pm_qos_submitter_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	return snprintf(buf, PAGE_SIZE, "%d\n", host->pm_qos.submitter);
@@ -1920,7 +1920,7 @@ static ssize_t ufs_qcom_pm_qos_submitter_show(struct device *dev,
 static ssize_t ufs_qcom_pm_qos_submitter_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev->parent);
+	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	u32 value;
 
@@ -1941,7 +1941,7 @@ static void ufs_qcom_pm_qos_add_attr(struct ufs_qcom_host *host,
 	sysfs_attr_init(&attr->attr);
 	attr->attr.name = name;
 	attr->attr.mode = S_IRUGO | S_IWUSR;
-	if (device_create_file(host->hba->var->dev, attr))
+	if (device_create_file(host->hba->dev, attr))
 		dev_dbg(host->hba->dev, "Failed to create sysfs for %s\n", name);
 }
 
@@ -2062,6 +2062,7 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 		goto free_groups;
 	}
 
+	//Vmax: var->dev is never set, so the nodes go on the host device
 	/* PM QoS latency sys-fs attribute */
 	attr = &host->pm_qos.latency_attr;
 	attr->show = ufs_qcom_pm_qos_latency_show;
@@ -2069,7 +2070,7 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 	sysfs_attr_init(&attr->attr);
 	attr->attr.name = "pm_qos_latency_us";
 	attr->attr.mode = S_IRUGO | S_IWUSR;
-	if (device_create_file(host->hba->var->dev, attr))
+	if (device_create_file(host->hba->dev, attr))
 		dev_dbg(host->hba->dev, "Failed to create sysfs for pm_qos_latency_us\n");
 
 	/* PM QoS enable sys-fs attribute */
@@ -2079,7 +2080,7 @@ static int ufs_qcom_pm_qos_init(struct ufs_qcom_host *host)
 	sysfs_attr_init(&attr->attr);
 	attr->attr.name = "pm_qos_enable";
 	attr->attr.mode = S_IRUGO | S_IWUSR;
-	if (device_create_file(host->hba->var->dev, attr))
+	if (device_create_file(host->hba->dev, attr))
 		dev_dbg(host->hba->dev, "Failed to create sysfs for pm_qos enable\n");
 
 	ufs_qcom_pm_qos_add_attr(host, &host->pm_qos.hold_attr,
