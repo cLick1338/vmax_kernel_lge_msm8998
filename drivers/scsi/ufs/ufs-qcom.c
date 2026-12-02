@@ -38,7 +38,7 @@
 #define MAX_PROP_SIZE		   32
 #define VDDP_REF_CLK_MIN_UV        1200000
 #define VDDP_REF_CLK_MAX_UV        1200000
-#define UFS_QCOM_PM_QOS_HOLD_US	3000 //Vmax: keep votes across short gaps
+#define UFS_QCOM_PM_QOS_HOLD_US	5000 //Vmax: keep votes across short gaps
 
 #define UFS_QCOM_DEFAULT_DBG_PRINT_EN	\
 	(UFS_QCOM_DBG_PRINT_REGS_EN | UFS_QCOM_DBG_PRINT_TEST_BUS_EN)
