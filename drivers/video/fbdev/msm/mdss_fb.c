@@ -1044,6 +1044,23 @@ static DEVICE_ATTR(msm_fb_persist_mode, S_IRUGO | S_IWUSR,
 	mdss_fb_get_persist_mode, mdss_fb_change_persist_mode);
 static DEVICE_ATTR(idle_power_collapse, S_IRUGO, mdss_fb_idle_pc_notify, NULL);
 
+//Vmax: frame-imminent hint (power HAL DISPLAY_UPDATE_IMMINENT) wakes cmd-mode MDSS early
+static ssize_t mdss_fb_early_wakeup_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct fb_info *fbi = dev_get_drvdata(dev);
+	struct msm_fb_data_type *mfd = fbi->par;
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+	if (val && mdss_fb_is_power_on(mfd) && mfd->mdp.early_wake_hint)
+		mfd->mdp.early_wake_hint(mfd);
+	return len;
+}
+static DEVICE_ATTR(early_wakeup, S_IWUSR | S_IWGRP, NULL,
+	mdss_fb_early_wakeup_store);
+
 static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_msm_fb_type.attr,
 	&dev_attr_msm_fb_split.attr,
@@ -1059,6 +1076,7 @@ static struct attribute *mdss_fb_attrs[] = {
 	&dev_attr_measured_fps.attr,
 	&dev_attr_msm_fb_persist_mode.attr,
 	&dev_attr_idle_power_collapse.attr,
+	&dev_attr_early_wakeup.attr,
 	NULL,
 };
 

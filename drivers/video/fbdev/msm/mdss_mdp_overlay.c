@@ -6380,9 +6380,20 @@ int mdss_mdp_input_event_handler(struct msm_fb_data_type *mfd)
 
 	if (ctl && mdss_panel_is_power_on(ctl->power_state) &&
 	    ctl->ops.early_wake_up_fnc)
-		rc = ctl->ops.early_wake_up_fnc(ctl);
+		rc = ctl->ops.early_wake_up_fnc(ctl, true);
 
 	return rc;
+}
+
+//Vmax: userspace frame hint; SF already throttles it, so skip the input rate limit
+static int mdss_mdp_early_wake_hint(struct msm_fb_data_type *mfd)
+{
+	struct mdss_mdp_ctl *ctl = mfd_to_ctl(mfd);
+
+	if (ctl && mdss_panel_is_power_on(ctl->power_state) &&
+	    ctl->ops.early_wake_up_fnc)
+		return ctl->ops.early_wake_up_fnc(ctl, false);
+	return 0;
 }
 
 #if defined(CONFIG_LGE_DISPLAY_COMMON)
@@ -6489,6 +6500,7 @@ int mdss_mdp_overlay_init(struct msm_fb_data_type *mfd)
 	mdp5_interface->splash_init_fnc = mdss_mdp_splash_init;
 	mdp5_interface->configure_panel = mdss_mdp_update_panel_info;
 	mdp5_interface->input_event_handler = mdss_mdp_input_event_handler;
+	mdp5_interface->early_wake_hint = mdss_mdp_early_wake_hint;
 	mdp5_interface->signal_retire_fence = mdss_mdp_signal_retire_fence;
 #if defined(CONFIG_LGE_DISPLAY_COMMON)
 	mdp5_interface->panel_reg_backup = mdss_mdp_panel_reg_backup;

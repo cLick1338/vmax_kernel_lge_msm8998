@@ -2540,7 +2540,8 @@ exit:
 	ATRACE_END(__func__);
 }
 
-static int mdss_mdp_video_early_wake_up(struct mdss_mdp_ctl *ctl)
+static int mdss_mdp_video_early_wake_up(struct mdss_mdp_ctl *ctl,
+	bool rate_limit)
 {
 	u64 curr_time;
 

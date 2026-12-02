@@ -3678,14 +3678,15 @@ fail:
 	ATRACE_END(__func__);
 }
 
-static int mdss_mdp_cmd_early_wake_up(struct mdss_mdp_ctl *ctl)
+static int mdss_mdp_cmd_early_wake_up(struct mdss_mdp_ctl *ctl,
+	bool rate_limit)
 {
 	u64 curr_time;
 	struct mdss_mdp_cmd_ctx *ctx;
 
 	curr_time = ktime_to_us(ktime_get());
 
-	if ((curr_time - ctl->last_input_time) <
+	if (rate_limit && (curr_time - ctl->last_input_time) <
 			INPUT_EVENT_HANDLER_DELAY_USECS)
 		return 0;
 	ctl->last_input_time = curr_time;
@@ -3698,7 +3699,7 @@ static int mdss_mdp_cmd_early_wake_up(struct mdss_mdp_ctl *ctl)
 	 * Only schedule if the interface has not been stopped.
 	 */
 	if (ctx && !ctx->intf_stopped)
-		schedule_work(&ctx->early_wakeup_clk_work);
+		queue_work(system_highpri_wq, &ctx->early_wakeup_clk_work); //Vmax: wake races the first frame
 	return 0;
 }
 

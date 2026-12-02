@@ -438,7 +438,7 @@ struct mdss_mdp_ctl_intfs_ops {
 					struct mdss_mdp_vsync_handler *);
 	int (*config_fps_fnc)(struct mdss_mdp_ctl *ctl, int new_fps);
 	int (*restore_fnc)(struct mdss_mdp_ctl *ctl, bool locked);
-	int (*early_wake_up_fnc)(struct mdss_mdp_ctl *ctl);
+	int (*early_wake_up_fnc)(struct mdss_mdp_ctl *ctl, bool rate_limit);
 
 	/*
 	 * reconfigure interface for new resolution, called before (pre=1)
