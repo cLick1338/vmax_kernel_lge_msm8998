@@ -194,6 +194,18 @@ int adm_get_default_copp_idx(int port_id)
 	return -EINVAL;
 }
 
+//Vmax: COPP channel count, for per-stream matrices sized to the COPP
+int adm_get_copp_channels(int port_id, int copp_idx)
+{
+	int port_idx;
+
+	port_id = afe_convert_virtual_to_portid(port_id);
+	port_idx = adm_validate_and_get_port_index(port_id);
+	if (port_idx < 0 || copp_idx < 0 || copp_idx >= MAX_COPPS_PER_PORT)
+		return -EINVAL;
+	return atomic_read(&this_adm.copp.channels[port_idx][copp_idx]);
+}
+
 int adm_get_topology_for_port_from_copp_id(int port_id, int copp_id)
 {
 	int port_idx = adm_validate_and_get_port_index(port_id), idx;

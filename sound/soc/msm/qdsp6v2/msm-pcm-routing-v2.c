@@ -1221,6 +1221,77 @@ static bool route_check_fe_id_adm_support(int fe_id)
 	return rc;
 }
 
+//Vmax: dual speakers - per-stream matrices for any FE routed to both the
+//speaker and the earpiece BE. Weights are Q14 over the stream's FL/FR and are
+//sent to every output channel of the leg's COPP. Caller holds routing_lock.
+#define DUAL_SPK_LEGS 2
+#define DUAL_SPK_IN_CH 2
+static struct {
+	int enable;
+	int be[DUAL_SPK_LEGS];
+	int w[DUAL_SPK_LEGS][DUAL_SPK_IN_CH];
+} dual_spk = { .be = { -1, -1 } };
+
+static bool dual_spk_be_has_fe(int be, int fe_id)
+{
+	return be >= 0 && be < MSM_BACKEND_DAI_MAX && msm_bedais[be].active &&
+		test_bit(fe_id, &msm_bedais[be].fe_sessions[0]);
+}
+
+static void dual_spk_send(int fe_id, int be, const int *w, bool reset)
+{
+	struct msm_pcm_channel_mixer *mix;
+	unsigned long copp = session_copp_map[fe_id][SESSION_TYPE_RX][be];
+	int sid = fe_dai_map[fe_id][SESSION_TYPE_RX].strm_id;
+	int j, ch, out_ch, ret;
+
+	mix = kzalloc(sizeof(*mix), GFP_KERNEL);
+	if (!mix)
+		return;
+	for (j = 0; j < MAX_COPPS_PER_PORT; j++) {
+		if (!test_bit(j, &copp))
+			continue;
+		out_ch = adm_get_copp_channels(msm_bedais[be].port_id, j);
+		if (out_ch <= 0 || out_ch > ADM_MAX_CHANNELS)
+			continue;
+		memset(mix, 0, sizeof(*mix));
+		mix->enable = true;
+		mix->output_channel = out_ch;
+		mix->input_channels[0] = DUAL_SPK_IN_CH;
+		for (ch = 0; ch < out_ch; ch++) {
+			if (reset && out_ch == DUAL_SPK_IN_CH) {
+				mix->channel_weight[ch][ch] = 16384; //identity
+			} else if (reset) {
+				mix->channel_weight[ch][0] = 8192; //(L+R)/2
+				mix->channel_weight[ch][1] = 8192;
+			} else {
+				mix->channel_weight[ch][0] = w[0];
+				mix->channel_weight[ch][1] = w[1];
+			}
+		}
+		ret = adm_programable_channel_mixer(msm_bedais[be].port_id, j,
+						    sid, SESSION_TYPE_RX, mix, 0);
+		if (ret)
+			pr_err("%s: fe %d be %d copp %d failed %d\n",
+			       __func__, fe_id, be, j, ret);
+	}
+	kfree(mix);
+}
+
+static void dual_spk_apply(int fe_id)
+{
+	int leg;
+
+	if (!dual_spk.enable || fe_id >= MSM_FRONTEND_DAI_MM_SIZE ||
+	    fe_dai_map[fe_id][SESSION_TYPE_RX].strm_id == INVALID_SESSION)
+		return;
+	for (leg = 0; leg < DUAL_SPK_LEGS; leg++)
+		if (!dual_spk_be_has_fe(dual_spk.be[leg], fe_id))
+			return;
+	for (leg = 0; leg < DUAL_SPK_LEGS; leg++)
+		dual_spk_send(fe_id, dual_spk.be[leg], dual_spk.w[leg], false);
+}
+
 int msm_pcm_routing_reg_phy_compr_stream(int fe_id, int perf_mode,
 					  int dspst_id, int stream_type,
 					  uint32_t passthr_mode)
@@ -1398,6 +1469,8 @@ int msm_pcm_routing_reg_phy_compr_stream(int fe_id, int perf_mode,
 		adm_matrix_map(path_type, payload, perf_mode, passthr_mode);
 		msm_pcm_routng_cfg_matrix_map_pp(payload, path_type, perf_mode);
 	}
+	if (session_type == SESSION_TYPE_RX && passthr_mode == LEGACY_PCM)
+		dual_spk_apply(fe_id); //Vmax
 	mutex_unlock(&routing_lock);
 	return 0;
 }
@@ -1710,6 +1783,8 @@ int msm_pcm_routing_reg_phy_stream(int fedai_id, int perf_mode,
 
 	ret = msm_pcm_routing_channel_mixer(fedai_id, perf_mode,
 				dspst_id, stream_type);
+	if (session_type == SESSION_TYPE_RX)
+		dual_spk_apply(fedai_id); //Vmax
 	mutex_unlock(&routing_lock);
 	return ret;
 }
@@ -1955,6 +2030,9 @@ static void msm_pcm_routing_process_audio(u16 reg, u16 val, int set)
 				msm_pcm_routing_cfg_pp(msm_bedais[reg].port_id,
 						       copp_idx, topology,
 						       channels);
+			if (session_type == SESSION_TYPE_RX &&
+			    passthr_mode == LEGACY_PCM)
+				dual_spk_apply(val); //Vmax
 		}
 	} else {
 		if (test_bit(val, &msm_bedais[reg].fe_sessions[0]) &&
@@ -1994,6 +2072,11 @@ static void msm_pcm_routing_process_audio(u16 reg, u16 val, int set)
 						     path_type,
 						     fdai->perf_mode,
 						     passthr_mode);
+			//Vmax: earpiece leg gone, give the speaker its default mix back
+			if (dual_spk.enable && session_type == SESSION_TYPE_RX &&
+			    reg == dual_spk.be[1] && val < MSM_FRONTEND_DAI_MM_SIZE &&
+			    dual_spk_be_has_fe(dual_spk.be[0], val))
+				dual_spk_send(val, dual_spk.be[0], NULL, true);
 		}
 	}
 	if ((msm_bedais[reg].port_id == VOICE_RECORD_RX)
@@ -16349,6 +16432,69 @@ static int msm_routing_put_app_type_cfg_control(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+//Vmax: "Dual Spk Matrix" = enable, speaker BE, earpiece BE,
+//speaker FL/FR weight, earpiece FL/FR weight (Q14, 16384 = unity)
+static int msm_routing_get_dual_spk(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	long *v = ucontrol->value.integer.value;
+
+	mutex_lock(&routing_lock);
+	v[0] = dual_spk.enable;
+	v[1] = dual_spk.be[0];
+	v[2] = dual_spk.be[1];
+	v[3] = dual_spk.w[0][0];
+	v[4] = dual_spk.w[0][1];
+	v[5] = dual_spk.w[1][0];
+	v[6] = dual_spk.w[1][1];
+	mutex_unlock(&routing_lock);
+	return 0;
+}
+
+static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	long *v = ucontrol->value.integer.value;
+	int i, fe, old_spk;
+	bool was_on;
+
+	for (i = 1; i <= 2; i++)
+		if (v[0] && (v[i] < 0 || v[i] >= MSM_BACKEND_DAI_MAX ||
+			     v[1] == v[2]))
+			return -EINVAL;
+	for (i = 3; i <= 6; i++)
+		if (v[i] < 0 || v[i] > 16384)
+			return -EINVAL;
+
+	mutex_lock(&routing_lock);
+	was_on = dual_spk.enable;
+	old_spk = dual_spk.be[0];
+	dual_spk.enable = !!v[0];
+	if (dual_spk.enable) {
+		dual_spk.be[0] = v[1];
+		dual_spk.be[1] = v[2];
+	}
+	dual_spk.w[0][0] = v[3];
+	dual_spk.w[0][1] = v[4];
+	dual_spk.w[1][0] = v[5];
+	dual_spk.w[1][1] = v[6];
+	for (fe = 0; fe < MSM_FRONTEND_DAI_MM_SIZE; fe++) {
+		if (fe_dai_map[fe][SESSION_TYPE_RX].strm_id == INVALID_SESSION)
+			continue;
+		if (dual_spk.enable)
+			dual_spk_apply(fe);
+		else if (was_on && dual_spk_be_has_fe(old_spk, fe))
+			dual_spk_send(fe, old_spk, NULL, true);
+	}
+	mutex_unlock(&routing_lock);
+	return 0;
+}
+
+static const struct snd_kcontrol_new dual_spk_controls[] = {
+	SOC_SINGLE_MULTI_EXT("Dual Spk Matrix", SND_SOC_NOPM, 0, 0x7FFF, 0, 7,
+	msm_routing_get_dual_spk, msm_routing_put_dual_spk),
+};
+
 static const struct snd_kcontrol_new app_type_cfg_controls[] = {
 	SOC_SINGLE_MULTI_EXT("App Type Config", SND_SOC_NOPM, 0,
 	0x7FFFFFFF, 0, 128, msm_routing_get_app_type_cfg_control,
@@ -22775,6 +22921,9 @@ static int msm_routing_probe(struct snd_soc_platform *platform)
 
 	snd_soc_add_platform_controls(platform, app_type_cfg_controls,
 				      ARRAY_SIZE(app_type_cfg_controls));
+
+	snd_soc_add_platform_controls(platform, dual_spk_controls,
+				      ARRAY_SIZE(dual_spk_controls));
 
 	snd_soc_add_platform_controls(platform, lsm_app_type_cfg_controls,
 				      ARRAY_SIZE(lsm_app_type_cfg_controls));
