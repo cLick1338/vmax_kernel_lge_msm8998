@@ -379,6 +379,13 @@ struct kgsl_sync_fence_waiter *kgsl_sync_fence_async_wait(int fd,
 	if (fence == NULL)
 		return ERR_PTR(-EINVAL);
 
+	// Already signaled or errored: skip the waiter allocation
+	status = atomic_read(&fence->status);
+	if (status <= 0) {
+		sync_fence_put(fence);
+		return status ? ERR_PTR(status) : NULL;
+	}
+
 	/* create the waiter */
 	kwaiter = kzalloc(sizeof(*kwaiter), GFP_ATOMIC);
 	if (kwaiter == NULL) {
