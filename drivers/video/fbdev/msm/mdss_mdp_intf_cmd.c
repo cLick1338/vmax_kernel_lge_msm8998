@@ -3673,6 +3673,11 @@ static void early_wakeup_work(struct work_struct *work)
 	rc = mdss_mdp_resource_control(ctl, MDP_RSRC_CTL_EVENT_EARLY_WAKE_UP);
 	if (rc)
 		pr_err("%s: failed to control resources\n", __func__);
+	else {
+		ATRACE_BEGIN("pp_early_resume");
+		mdss_mdp_pp_early_resume(ctl);
+		ATRACE_END("pp_early_resume");
+	}
 
 fail:
 	ATRACE_END(__func__);

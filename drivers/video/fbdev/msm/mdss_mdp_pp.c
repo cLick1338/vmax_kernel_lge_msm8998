@@ -2947,6 +2947,29 @@ exit:
 	return ret;
 }
 
+//Vmax: early wake writes the post-idle DSPP/LUT restore so the first kickoff skips it
+void mdss_mdp_pp_early_resume(struct mdss_mdp_ctl *ctl)
+{
+	struct mdss_mdp_pp_program_info info = {PP_PROGRAM_ALL, 0, 0};
+	u32 disp_num;
+
+	if (!ctl || !ctl->mfd || !mdss_pp_res || ctl->is_video_mode ||
+	    ctl->mfd->dcm_state == DTM_ENTER)
+		return;
+	disp_num = ctl->mfd->index;
+	if (disp_num >= MDSS_BLOCK_DISP_NUM)
+		return;
+	if (!mutex_trylock(&ctl->lock))
+		return; //commit in flight restores PP itself
+	if (mdss_mdp_ctl_is_power_on(ctl) &&
+	    IS_PP_RESUME_COMMIT(mdss_pp_res->pp_disp_flags[disp_num])) {
+		mutex_lock(&ctl->flush_lock);
+		mdss_mdp_pp_setup_locked(ctl, &info); //flush bits ride the next kickoff
+		mutex_unlock(&ctl->flush_lock);
+	}
+	mutex_unlock(&ctl->lock);
+}
+
 /*
  * Set dirty and write bits on features that were enabled so they will be
  * reconfigured
