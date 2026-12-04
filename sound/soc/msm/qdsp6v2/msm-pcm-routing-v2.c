@@ -1226,12 +1226,14 @@ static bool route_check_fe_id_adm_support(int fe_id)
 //sent to every output channel of the leg's COPP. With split set, PCM streams
 //come pre-split by the HAL (FL = speaker, FR = delayed earpiece) and each leg
 //takes only its channel at the sum of its weights; compress streams keep the
-//mix. Caller holds routing_lock.
+//mix. With drc_off the speaker COPP's MBDRCs are disabled (the matrix sits
+//before them, so they would undo the speaker cut). Caller holds routing_lock.
 #define DUAL_SPK_LEGS 2
 #define DUAL_SPK_IN_CH 2
 static struct {
 	int enable;
 	int split;
+	int drc_off;
 	int be[DUAL_SPK_LEGS];
 	int w[DUAL_SPK_LEGS][DUAL_SPK_IN_CH];
 } dual_spk = { .be = { -1, -1 } };
@@ -1283,7 +1285,35 @@ static void dual_spk_send(int fe_id, int be, const int *w, bool reset)
 	kfree(mix);
 }
 
-static void dual_spk_apply(int fe_id)
+//speaker COPP loudness DRCs (MBDRC v2/v3), back on with drc_restore
+static const u32 dual_spk_drc_mods[] = { 0x1070B, 0x1090B };
+
+static void dual_spk_drc(int fe_id, int be, bool on)
+{
+	struct param_hdr_v3 hdr = {0};
+	unsigned long copp = session_copp_map[fe_id][SESSION_TYPE_RX][be];
+	u32 en = on;
+	int j, m, ret;
+
+	hdr.instance_id = INSTANCE_ID_0;
+	hdr.param_id = ASM_PARAM_ID_MBDRC_ENABLE;
+	hdr.param_size = sizeof(en);
+	for (j = 0; j < MAX_COPPS_PER_PORT; j++) {
+		if (!test_bit(j, &copp))
+			continue;
+		for (m = 0; m < ARRAY_SIZE(dual_spk_drc_mods); m++) {
+			hdr.module_id = dual_spk_drc_mods[m];
+			ret = adm_pack_and_set_one_pp_param(
+				msm_bedais[be].port_id, j, hdr, (u8 *)&en);
+			if (ret)
+				pr_err_ratelimited("%s: be %d copp %d mod 0x%x en %d failed %d\n",
+						   __func__, be, j, hdr.module_id,
+						   on, ret);
+		}
+	}
+}
+
+static void dual_spk_apply_drc(int fe_id, bool drc_restore)
 {
 	int leg, w[DUAL_SPK_IN_CH];
 	bool split;
@@ -1295,6 +1325,9 @@ static void dual_spk_apply(int fe_id)
 		if (!dual_spk_be_has_fe(dual_spk.be[leg], fe_id))
 			return;
 	split = dual_spk.split && test_bit(fe_id, dual_spk_pcm_fe);
+	//DRC off before the speaker cut shrinks, back on after it grew
+	if (dual_spk.drc_off)
+		dual_spk_drc(fe_id, dual_spk.be[0], false);
 	for (leg = 0; leg < DUAL_SPK_LEGS; leg++) {
 		if (split) {
 			w[leg] = min(dual_spk.w[leg][0] + dual_spk.w[leg][1],
@@ -1304,6 +1337,13 @@ static void dual_spk_apply(int fe_id)
 		dual_spk_send(fe_id, dual_spk.be[leg],
 			      split ? w : dual_spk.w[leg], false);
 	}
+	if (!dual_spk.drc_off && drc_restore)
+		dual_spk_drc(fe_id, dual_spk.be[0], true);
+}
+
+static void dual_spk_apply(int fe_id)
+{
+	dual_spk_apply_drc(fe_id, false);
 }
 
 int msm_pcm_routing_reg_phy_compr_stream(int fe_id, int perf_mode,
@@ -2094,8 +2134,11 @@ static void msm_pcm_routing_process_audio(u16 reg, u16 val, int set)
 			//Vmax: earpiece leg gone, give the speaker its default mix back
 			if (dual_spk.enable && session_type == SESSION_TYPE_RX &&
 			    reg == dual_spk.be[1] && val < MSM_FRONTEND_DAI_MM_SIZE &&
-			    dual_spk_be_has_fe(dual_spk.be[0], val))
+			    dual_spk_be_has_fe(dual_spk.be[0], val)) {
 				dual_spk_send(val, dual_spk.be[0], NULL, true);
+				if (dual_spk.drc_off)
+					dual_spk_drc(val, dual_spk.be[0], true);
+			}
 		}
 	}
 	if ((msm_bedais[reg].port_id == VOICE_RECORD_RX)
@@ -16452,7 +16495,8 @@ static int msm_routing_put_app_type_cfg_control(struct snd_kcontrol *kcontrol,
 }
 
 //Vmax: "Dual Spk Matrix" = enable, speaker BE, earpiece BE,
-//speaker FL/FR weight, earpiece FL/FR weight (Q14, 16384 = unity), split
+//speaker FL/FR weight, earpiece FL/FR weight (Q14, 16384 = unity), split,
+//speaker DRC off
 static int msm_routing_get_dual_spk(struct snd_kcontrol *kcontrol,
 				    struct snd_ctl_elem_value *ucontrol)
 {
@@ -16467,6 +16511,7 @@ static int msm_routing_get_dual_spk(struct snd_kcontrol *kcontrol,
 	v[5] = dual_spk.w[1][0];
 	v[6] = dual_spk.w[1][1];
 	v[7] = dual_spk.split;
+	v[8] = dual_spk.drc_off;
 	mutex_unlock(&routing_lock);
 	return 0;
 }
@@ -16476,7 +16521,7 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 {
 	long *v = ucontrol->value.integer.value;
 	int i, fe, old_spk;
-	bool was_on;
+	bool was_on, was_drc_off;
 
 	for (i = 1; i <= 2; i++)
 		if (v[0] && (v[i] < 0 || v[i] >= MSM_BACKEND_DAI_MAX ||
@@ -16488,6 +16533,7 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 
 	mutex_lock(&routing_lock);
 	was_on = dual_spk.enable;
+	was_drc_off = was_on && dual_spk.drc_off;
 	old_spk = dual_spk.be[0];
 	dual_spk.enable = !!v[0];
 	if (dual_spk.enable) {
@@ -16499,20 +16545,24 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 	dual_spk.w[1][0] = v[5];
 	dual_spk.w[1][1] = v[6];
 	dual_spk.split = !!v[7];
+	dual_spk.drc_off = dual_spk.enable && v[8];
 	for (fe = 0; fe < MSM_FRONTEND_DAI_MM_SIZE; fe++) {
 		if (fe_dai_map[fe][SESSION_TYPE_RX].strm_id == INVALID_SESSION)
 			continue;
-		if (dual_spk.enable)
-			dual_spk_apply(fe);
-		else if (was_on && dual_spk_be_has_fe(old_spk, fe))
+		if (dual_spk.enable) {
+			dual_spk_apply_drc(fe, was_drc_off);
+		} else if (was_on && dual_spk_be_has_fe(old_spk, fe)) {
 			dual_spk_send(fe, old_spk, NULL, true);
+			if (was_drc_off)
+				dual_spk_drc(fe, old_spk, true);
+		}
 	}
 	mutex_unlock(&routing_lock);
 	return 0;
 }
 
 static const struct snd_kcontrol_new dual_spk_controls[] = {
-	SOC_SINGLE_MULTI_EXT("Dual Spk Matrix", SND_SOC_NOPM, 0, 0x7FFF, 0, 8,
+	SOC_SINGLE_MULTI_EXT("Dual Spk Matrix", SND_SOC_NOPM, 0, 0x7FFF, 0, 9,
 	msm_routing_get_dual_spk, msm_routing_put_dual_spk),
 };
 
