@@ -1313,6 +1313,45 @@ static void dual_spk_drc(int fe_id, int be, bool on)
 	}
 }
 
+//earpiece leg psychoacoustic bass: PBE config + enable from "Dual Spk Ear PBE"
+#define DUAL_SPK_PBE_MAX 236 //sizeof(struct pbe_config_t)
+static struct {
+	u32 enable;
+	u32 len;
+	u8 cfg[DUAL_SPK_PBE_MAX];
+} dual_spk_pbe;
+
+static void dual_spk_send_pbe(int fe_id, int be, bool on)
+{
+	struct param_hdr_v3 hdr = {0};
+	unsigned long copp = session_copp_map[fe_id][SESSION_TYPE_RX][be];
+	u32 en = on;
+	int j, ret;
+
+	hdr.module_id = AUDPROC_MODULE_ID_PBE;
+	hdr.instance_id = INSTANCE_ID_0;
+	for (j = 0; j < MAX_COPPS_PER_PORT; j++) {
+		if (!test_bit(j, &copp))
+			continue;
+		ret = 0;
+		if (on) {
+			hdr.param_id = AUDPROC_PARAM_ID_PBE_PARAM_CONFIG;
+			hdr.param_size = dual_spk_pbe.len;
+			ret = adm_pack_and_set_one_pp_param(
+				msm_bedais[be].port_id, j, hdr, dual_spk_pbe.cfg);
+		}
+		if (!ret) {
+			hdr.param_id = AUDPROC_PARAM_ID_PBE_ENABLE;
+			hdr.param_size = sizeof(en);
+			ret = adm_pack_and_set_one_pp_param(
+				msm_bedais[be].port_id, j, hdr, (u8 *)&en);
+		}
+		if (ret)
+			pr_err_ratelimited("%s: be %d copp %d en %d failed %d\n",
+					   __func__, be, j, on, ret);
+	}
+}
+
 static void dual_spk_apply_drc(int fe_id, bool drc_restore)
 {
 	int leg, w[DUAL_SPK_IN_CH];
@@ -1339,6 +1378,8 @@ static void dual_spk_apply_drc(int fe_id, bool drc_restore)
 	}
 	if (!dual_spk.drc_off && drc_restore)
 		dual_spk_drc(fe_id, dual_spk.be[0], true);
+	if (dual_spk_pbe.enable)
+		dual_spk_send_pbe(fe_id, dual_spk.be[1], true);
 }
 
 static void dual_spk_apply(int fe_id)
@@ -16520,7 +16561,7 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 				    struct snd_ctl_elem_value *ucontrol)
 {
 	long *v = ucontrol->value.integer.value;
-	int i, fe, old_spk;
+	int i, fe, old_spk, old_ear;
 	bool was_on, was_drc_off;
 
 	for (i = 1; i <= 2; i++)
@@ -16535,6 +16576,7 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 	was_on = dual_spk.enable;
 	was_drc_off = was_on && dual_spk.drc_off;
 	old_spk = dual_spk.be[0];
+	old_ear = dual_spk.be[1];
 	dual_spk.enable = !!v[0];
 	if (dual_spk.enable) {
 		dual_spk.be[0] = v[1];
@@ -16555,7 +16597,49 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 			dual_spk_send(fe, old_spk, NULL, true);
 			if (was_drc_off)
 				dual_spk_drc(fe, old_spk, true);
+			if (dual_spk_pbe.enable &&
+			    dual_spk_be_has_fe(old_ear, fe))
+				dual_spk_send_pbe(fe, old_ear, false);
 		}
+	}
+	mutex_unlock(&routing_lock);
+	return 0;
+}
+
+//Vmax: "Dual Spk Ear PBE" = u32 enable, u32 config length, PBE config
+//(struct pbe_config_t, trimmed to the filter orders), for the earpiece leg
+static int msm_routing_get_dual_spk_pbe(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	mutex_lock(&routing_lock);
+	memcpy(ucontrol->value.bytes.data, &dual_spk_pbe, sizeof(dual_spk_pbe));
+	mutex_unlock(&routing_lock);
+	return 0;
+}
+
+static int msm_routing_put_dual_spk_pbe(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	u32 en, len;
+	int fe;
+	bool was_on;
+
+	memcpy(&en, ucontrol->value.bytes.data, sizeof(en));
+	memcpy(&len, ucontrol->value.bytes.data + sizeof(en), sizeof(len));
+	if (en > 1 || (en && (len < PBE_CONFIG_PARAM_LEN * sizeof(u16) ||
+			      len > DUAL_SPK_PBE_MAX || len % 4)))
+		return -EINVAL;
+
+	mutex_lock(&routing_lock);
+	was_on = dual_spk_pbe.enable;
+	memcpy(&dual_spk_pbe, ucontrol->value.bytes.data, sizeof(dual_spk_pbe));
+	for (fe = 0; dual_spk.enable && fe < MSM_FRONTEND_DAI_MM_SIZE; fe++) {
+		if (fe_dai_map[fe][SESSION_TYPE_RX].strm_id == INVALID_SESSION ||
+		    !dual_spk_be_has_fe(dual_spk.be[0], fe) ||
+		    !dual_spk_be_has_fe(dual_spk.be[1], fe))
+			continue;
+		if (en || was_on)
+			dual_spk_send_pbe(fe, dual_spk.be[1], en);
 	}
 	mutex_unlock(&routing_lock);
 	return 0;
@@ -16564,6 +16648,8 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 static const struct snd_kcontrol_new dual_spk_controls[] = {
 	SOC_SINGLE_MULTI_EXT("Dual Spk Matrix", SND_SOC_NOPM, 0, 0x7FFF, 0, 9,
 	msm_routing_get_dual_spk, msm_routing_put_dual_spk),
+	SND_SOC_BYTES_EXT("Dual Spk Ear PBE", 2 * sizeof(u32) + DUAL_SPK_PBE_MAX,
+	msm_routing_get_dual_spk_pbe, msm_routing_put_dual_spk_pbe),
 };
 
 static const struct snd_kcontrol_new app_type_cfg_controls[] = {
