@@ -1223,14 +1223,19 @@ static bool route_check_fe_id_adm_support(int fe_id)
 
 //Vmax: dual speakers - per-stream matrices for any FE routed to both the
 //speaker and the earpiece BE. Weights are Q14 over the stream's FL/FR and are
-//sent to every output channel of the leg's COPP. Caller holds routing_lock.
+//sent to every output channel of the leg's COPP. With split set, PCM streams
+//come pre-split by the HAL (FL = speaker, FR = delayed earpiece) and each leg
+//takes only its channel at the sum of its weights; compress streams keep the
+//mix. Caller holds routing_lock.
 #define DUAL_SPK_LEGS 2
 #define DUAL_SPK_IN_CH 2
 static struct {
 	int enable;
+	int split;
 	int be[DUAL_SPK_LEGS];
 	int w[DUAL_SPK_LEGS][DUAL_SPK_IN_CH];
 } dual_spk = { .be = { -1, -1 } };
+static DECLARE_BITMAP(dual_spk_pcm_fe, MSM_FRONTEND_DAI_MM_SIZE);
 
 static bool dual_spk_be_has_fe(int be, int fe_id)
 {
@@ -1280,7 +1285,8 @@ static void dual_spk_send(int fe_id, int be, const int *w, bool reset)
 
 static void dual_spk_apply(int fe_id)
 {
-	int leg;
+	int leg, w[DUAL_SPK_IN_CH];
+	bool split;
 
 	if (!dual_spk.enable || fe_id >= MSM_FRONTEND_DAI_MM_SIZE ||
 	    fe_dai_map[fe_id][SESSION_TYPE_RX].strm_id == INVALID_SESSION)
@@ -1288,8 +1294,16 @@ static void dual_spk_apply(int fe_id)
 	for (leg = 0; leg < DUAL_SPK_LEGS; leg++)
 		if (!dual_spk_be_has_fe(dual_spk.be[leg], fe_id))
 			return;
-	for (leg = 0; leg < DUAL_SPK_LEGS; leg++)
-		dual_spk_send(fe_id, dual_spk.be[leg], dual_spk.w[leg], false);
+	split = dual_spk.split && test_bit(fe_id, dual_spk_pcm_fe);
+	for (leg = 0; leg < DUAL_SPK_LEGS; leg++) {
+		if (split) {
+			w[leg] = min(dual_spk.w[leg][0] + dual_spk.w[leg][1],
+				     16384);
+			w[!leg] = 0;
+		}
+		dual_spk_send(fe_id, dual_spk.be[leg],
+			      split ? w : dual_spk.w[leg], false);
+	}
 }
 
 int msm_pcm_routing_reg_phy_compr_stream(int fe_id, int perf_mode,
@@ -1469,6 +1483,8 @@ int msm_pcm_routing_reg_phy_compr_stream(int fe_id, int perf_mode,
 		adm_matrix_map(path_type, payload, perf_mode, passthr_mode);
 		msm_pcm_routng_cfg_matrix_map_pp(payload, path_type, perf_mode);
 	}
+	if (session_type == SESSION_TYPE_RX && fe_id < MSM_FRONTEND_DAI_MM_SIZE)
+		clear_bit(fe_id, dual_spk_pcm_fe); //Vmax
 	if (session_type == SESSION_TYPE_RX && passthr_mode == LEGACY_PCM)
 		dual_spk_apply(fe_id); //Vmax
 	mutex_unlock(&routing_lock);
@@ -1783,8 +1799,11 @@ int msm_pcm_routing_reg_phy_stream(int fedai_id, int perf_mode,
 
 	ret = msm_pcm_routing_channel_mixer(fedai_id, perf_mode,
 				dspst_id, stream_type);
-	if (session_type == SESSION_TYPE_RX)
-		dual_spk_apply(fedai_id); //Vmax
+	if (session_type == SESSION_TYPE_RX &&
+	    fedai_id < MSM_FRONTEND_DAI_MM_SIZE) {
+		set_bit(fedai_id, dual_spk_pcm_fe); //Vmax
+		dual_spk_apply(fedai_id);
+	}
 	mutex_unlock(&routing_lock);
 	return ret;
 }
@@ -16433,7 +16452,7 @@ static int msm_routing_put_app_type_cfg_control(struct snd_kcontrol *kcontrol,
 }
 
 //Vmax: "Dual Spk Matrix" = enable, speaker BE, earpiece BE,
-//speaker FL/FR weight, earpiece FL/FR weight (Q14, 16384 = unity)
+//speaker FL/FR weight, earpiece FL/FR weight (Q14, 16384 = unity), split
 static int msm_routing_get_dual_spk(struct snd_kcontrol *kcontrol,
 				    struct snd_ctl_elem_value *ucontrol)
 {
@@ -16447,6 +16466,7 @@ static int msm_routing_get_dual_spk(struct snd_kcontrol *kcontrol,
 	v[4] = dual_spk.w[0][1];
 	v[5] = dual_spk.w[1][0];
 	v[6] = dual_spk.w[1][1];
+	v[7] = dual_spk.split;
 	mutex_unlock(&routing_lock);
 	return 0;
 }
@@ -16478,6 +16498,7 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 	dual_spk.w[0][1] = v[4];
 	dual_spk.w[1][0] = v[5];
 	dual_spk.w[1][1] = v[6];
+	dual_spk.split = !!v[7];
 	for (fe = 0; fe < MSM_FRONTEND_DAI_MM_SIZE; fe++) {
 		if (fe_dai_map[fe][SESSION_TYPE_RX].strm_id == INVALID_SESSION)
 			continue;
@@ -16491,7 +16512,7 @@ static int msm_routing_put_dual_spk(struct snd_kcontrol *kcontrol,
 }
 
 static const struct snd_kcontrol_new dual_spk_controls[] = {
-	SOC_SINGLE_MULTI_EXT("Dual Spk Matrix", SND_SOC_NOPM, 0, 0x7FFF, 0, 7,
+	SOC_SINGLE_MULTI_EXT("Dual Spk Matrix", SND_SOC_NOPM, 0, 0x7FFF, 0, 8,
 	msm_routing_get_dual_spk, msm_routing_put_dual_spk),
 };
 
