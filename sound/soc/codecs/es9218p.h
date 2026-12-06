@@ -365,9 +365,9 @@ struct sabre_custom_filter es9218_sabre_custom_ft[] = {
         0,          0,          0,          0,          0,          0,          0,          0
     },
 
-    { // Stage 2 filter coefficients
-						0,          0,          0,          0,          0,          0,          0,          0,
-			0,          0,          0,          0,          0,          0,          0,          0
+    { // Stage 2 filter coefficients (LG stock for this slot; the panel overrides them)
+        0,          0,          0,          0,          0,          0,          99386,      355200,
+        880080,     1746102,    2801046,    3902774,    4736866,    5017414,    0,          0
     } //custom filter 4 (customizable by the panel)
   } //custom filter 1
 };

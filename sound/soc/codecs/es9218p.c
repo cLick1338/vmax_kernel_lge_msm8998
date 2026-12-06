@@ -341,6 +341,12 @@ static int g_left_volume = 0;
 static int g_right_volume = 0;
 static int g_playback_atten[2] = { 0, 0 }; // HAL stream volume, 0.5 dB steps
 static int g_sabre_cf_num = 8; // default = 8
+
+// per-filter master trim in 0.5 dB steps: built-ins -1 dB, coefficient slots 0 (their taps carry -0.98 dB)
+static int es9218_filter_trim(int filter)
+{
+    return filter <= 3 ? 0 : 2;
+}
 static int g_dop_flag = 0;
 static int g_auto_mute_flag = 0;
 static bool es9218_lowfi = false;       // parked in LowFi (RESETb high, R32 = 0) while state is BYPASS
@@ -682,7 +688,8 @@ static int es9218_master_trim(struct i2c_client *client, int vol)
     int ret = 0;
     u32 value;
 
-    if (vol >= sizeof(master_trim_tbl)/sizeof(master_trim_tbl[0])) {
+    vol += es9218_filter_trim(g_sabre_cf_num); // survives route enables resetting Master Volume to 0
+    if (vol < 0 || vol >= sizeof(master_trim_tbl)/sizeof(master_trim_tbl[0])) {
         pr_err("%s() : Invalid vol = %d return \n", __func__, vol);
         return -EINVAL;
     }
@@ -1067,14 +1074,6 @@ static ssize_t set_forced_ess_filter(struct device *dev,
     mutex_lock(&g_es9218_priv->power_lock);
     g_sabre_cf_num = input_filter;
 
-    // Logic taken from `mute_work_function` above
-    if(g_sabre_cf_num == SHORT_FILTER)
-        g_volume = 0;
-    else if(g_sabre_cf_num == SHARP_FILTER)
-        g_volume = 4;
-    else
-        g_volume = 2;
-
     if (es9218_sysfs_is_hifi()) {
         es9218_sabre_cfg_custom_filter(&es9218_sabre_custom_ft[g_sabre_cf_num]);
         es9218_master_trim(g_es9218_priv->i2c_client, g_volume);
@@ -1133,10 +1132,17 @@ static ssize_t set_forced_ess_custom_filter(struct device *dev,
 		return -EINVAL;
 	}
 
+	for (i = 2; i < MAX_FILTER_DATA_SIZE; i++) {
+		if (filter_data[i] < -8388608 || filter_data[i] > 8388607) {
+			pr_err("%s() : coefficient %d out of 24-bit range\n", __func__, i - 2);
+			return -EINVAL;
+		}
+	}
+
 	mutex_lock(&g_es9218_priv->power_lock);
 
 	/* Load the received data into the custom filter */
-	if(filter_data[0] >= 0 && filter_data[0] !=  5 && filter_data[0] <= 7) /* Load filter shape config */
+	if(filter_data[0] >= 0 && filter_data[0] <= 7) /* Load filter shape config */
 		es9218_sabre_custom_ft[3].shape    = filter_data[0];
 	if(filter_data[1] == 0 || filter_data[1] == 1) /* Copy filter symmetry config */
 		es9218_sabre_custom_ft[3].symmetry = filter_data[1];
@@ -1145,8 +1151,7 @@ static ssize_t set_forced_ess_custom_filter(struct device *dev,
 			 * Load stage 2 coefficients, totaling 14 data points. The last two datapoints are 
 			 * always zero according to ES9218/P's Official Datasheet.
 			 */
-		if(filter_data[i+2] <= 9999999 && filter_data[i+2] >= -9999999)
-			es9218_sabre_custom_ft[3].stage2_coeff[i] = filter_data[i+2];
+		es9218_sabre_custom_ft[3].stage2_coeff[i] = filter_data[i+2];
 	}
 		/* 
 		 * Stage 1 coefficients aren't needed... stage 2 seems to override them or at least
@@ -1424,8 +1429,7 @@ static int es9218_sabre_cfg_custom_filter(struct sabre_custom_filter *sabre_filt
     }
     es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_40 - 1, rv);
 
-    rv = (sabre_filter->shape << 5); // select the custom filter roll-off shape
-    rv |= 0x80;
+    rv = (sabre_filter->shape << 5); // ignored by the chip while PROG_COEFF_EN is set
     rc = es9218_write_reg07(rv);
     if (rc < 0) {
         pr_err("%s: rc = %d return ",__func__, rc);
@@ -2685,11 +2689,13 @@ static int lge_ess_digital_filter_setting_get(struct snd_kcontrol *kcontrol,
 static int lge_ess_digital_filter_setting_put(struct snd_kcontrol *kcontrol,
         struct snd_ctl_elem_value *ucontrol)
 {
-    int ret = 0;
+    int filter = (int)ucontrol->value.integer.value[0];
 
-    g_sabre_cf_num = (int)ucontrol->value.integer.value[0];
+    if (filter < 0 || filter > 11)
+        return -EINVAL;
+    g_sabre_cf_num = filter;
     pr_info("%s():filter num= %d\n", __func__, g_sabre_cf_num);
-    return ret;
+    return 0;
 }
 
 
@@ -2739,13 +2745,6 @@ static void mute_work_function(struct work_struct *work)
                         es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_16, g_right_fade_vol);
 		} else {
 //			pr_info("%s(): case 2 called volume g_fade_count %d\n", __func__, g_fade_count);
-			if(g_sabre_cf_num == SHORT_FILTER)
-			    g_volume = 0;
-			else if(g_sabre_cf_num == SHARP_FILTER)
-			    g_volume = 4;
-			else
-			    g_volume = 2;
-
                         es9218_master_trim(g_es9218_priv->i2c_client, g_volume);
 			fade_direction = VOLUME_UP;
 		}
@@ -2985,23 +2984,23 @@ static int es9218_filter_enum_get(struct snd_kcontrol *kcontrol,
 static int es9218_filter_enum_put(struct snd_kcontrol *kcontrol,
         struct snd_ctl_elem_value *ucontrol)
 {
-    int ret = 0;
+    int new_filter = (int)ucontrol->value.integer.value[0];
 
-#ifdef CONFIG_SND_SOC_LGE_ESS_DIGITAL_FILTER
-    int new_filter = 0;
-
-    new_filter = (int)ucontrol->value.integer.value[0];
     pr_info("%s(): g_sabre_cf_num %d, new filter num = %d \n", __func__, g_sabre_cf_num, new_filter);
+    if (new_filter < 0 || new_filter > 11)
+        return -EINVAL;
 
+    mutex_lock(&g_es9218_priv->power_lock);
     if (es9218_power_state < ESS_PS_HIFI) {
         pr_info("%s() : invalid state = %s\n", __func__, power_state[es9218_power_state]);
+        mutex_unlock(&g_es9218_priv->power_lock);
         return -EINVAL;
     }
-#endif
-    g_sabre_cf_num = (int)ucontrol->value.integer.value[0];
-    pr_debug("%s():filter num= %d\n", __func__, g_sabre_cf_num);
+    g_sabre_cf_num = new_filter;
     es9218_sabre_cfg_custom_filter(&es9218_sabre_custom_ft[g_sabre_cf_num]);
-    return ret;
+    es9218_master_trim(g_es9218_priv->i2c_client, g_volume);
+    mutex_unlock(&g_es9218_priv->power_lock);
+    return 0;
 }
 
 static int es9218_dop_get(struct snd_kcontrol *kcontrol,
@@ -3268,7 +3267,7 @@ static struct snd_kcontrol_new es9218_digital_ext_snd_controls[] = {
     SOC_DOUBLE_EXT("Es9018 Playback Attenuation", SND_SOC_NOPM, 0, 8, 0xFF, 0,
                     es9218_playback_atten_get,
                     es9218_playback_atten_put),
-    SOC_SINGLE_EXT("HIFI Custom Filter", SND_SOC_NOPM, 0, 12, 0, //current 0~3 custom filter num 4~11 built-in filter
+    SOC_SINGLE_EXT("HIFI Custom Filter", SND_SOC_NOPM, 0, 11, 0, //current 0~3 custom filter num 4~11 built-in filter
                     es9218_filter_enum_get,
                     es9218_filter_enum_put),
     //SOC_SINGLE_EXT("HIFI THD Value", SND_SOC_NOPM, 0, 0xFFFFFF, 0, //current 0~3 filter num
@@ -3278,7 +3277,7 @@ static struct snd_kcontrol_new es9218_digital_ext_snd_controls[] = {
     SOC_SINGLE_EXT("LGE ESS FADE INOUT", SND_SOC_NOPM, 0, 12, 0,
                     lge_ess_fade_inout_get,
                     lge_ess_fade_inout_put),
-    SOC_SINGLE_EXT("LGE ESS DIGITAL FILTER SETTING", SND_SOC_NOPM, 0, 12, 0,
+    SOC_SINGLE_EXT("LGE ESS DIGITAL FILTER SETTING", SND_SOC_NOPM, 0, 11, 0,
                     lge_ess_digital_filter_setting_get,
                     lge_ess_digital_filter_setting_put),
 #endif
