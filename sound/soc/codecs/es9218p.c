@@ -1092,131 +1092,95 @@ static ssize_t get_forced_ess_filter(struct device *dev,
 static DEVICE_ATTR(ess_filter, S_IWUSR|S_IRUGO, get_forced_ess_filter, set_forced_ess_filter);
 
 /* Custom ESS Filter (filter [3] has to be selected) */
-#define MAX_FILTER_DATA_SIZE     16 /* shape, symmetry, followed by 14 stage 2 coefficients */
-/* 
- * Let's try not to waste much space with string size here: 
- * size = 2 (char space used by shape and symmetry) +
- * 10 * 14 (all usable stage 2 coefficients, each can use a max of 8 chars) +
- * MAX_FILTER_DATA_SIZE (amount of commas needed) +
- * 1 ('\0' char)
- */
-#define MAX_FILTER_STRING_SIZE   (2 + (8 * 14) + MAX_FILTER_DATA_SIZE + 1)
+#define CUSTOM_FILTER_HEADER     16  /* shape, symmetry, 14 stage 2 coefficients */
+#define CUSTOM_FILTER_MAX_DATA   (CUSTOM_FILTER_HEADER + 128) /* + up to 128 stage 1 coefficients */
+static int es9218_stage1_stock[128]; // slot 3's built-in stage 1, restored by a write without stage 1
+static bool es9218_stage1_saved;
+
+/* "shape,symmetry,c0..c13[,s0..s127]": stage 1 omitted = built-in, fewer than 128 = zero padded */
 static ssize_t set_forced_ess_custom_filter(struct device *dev,
                    struct device_attribute *attr,
                    const char *buf, size_t count) {
-	char *datatoken, *delimiter = ",";
-	char *received_data, *cursor;
-	int filter_data[MAX_FILTER_DATA_SIZE], i = 0;
+	struct sabre_custom_filter *cf = &es9218_sabre_custom_ft[3];
+	char *datatoken, *received_data, *cursor;
+	int *filter_data;
+	int i = 0, n;
+	ssize_t ret = -EINVAL;
 
-	if (count >= MAX_FILTER_STRING_SIZE)
-		return -EINVAL;
-
+	filter_data = kmalloc_array(CUSTOM_FILTER_MAX_DATA, sizeof(int), GFP_KERNEL);
 	received_data = kstrndup(buf, count, GFP_KERNEL);
-	if (!received_data)
-		return -ENOMEM;
+	if (!filter_data || !received_data) {
+		ret = -ENOMEM;
+		goto out;
+	}
 
-	/* Tokenize received data and save into the filter data array (everything is an integer) */
 	cursor = strim(received_data);
-	while ((datatoken = strsep(&cursor, delimiter)) != NULL) {
-		if (i == MAX_FILTER_DATA_SIZE || kstrtoint(datatoken, 10, &filter_data[i]) != 0) {
+	while ((datatoken = strsep(&cursor, ",")) != NULL) {
+		if (i == CUSTOM_FILTER_MAX_DATA || kstrtoint(strim(datatoken), 10, &filter_data[i]) != 0) {
 			i = -1;
 			break;
 		}
 		i++;
 	}
-	//strsep() advances cursor, so free the original allocation
-	kfree(received_data);
+	n = i;
 
-	if (i != MAX_FILTER_DATA_SIZE) {
+	if (n < CUSTOM_FILTER_HEADER) {
 		pr_err("%s() : invalid filter data\n", __func__);
-		return -EINVAL;
+		goto out;
 	}
-
-	for (i = 2; i < MAX_FILTER_DATA_SIZE; i++) {
+	for (i = 2; i < n; i++) {
 		if (filter_data[i] < -8388608 || filter_data[i] > 8388607) {
-			pr_err("%s() : coefficient %d out of 24-bit range\n", __func__, i - 2);
-			return -EINVAL;
+			pr_err("%s() : value %d out of 24-bit range\n", __func__, i);
+			goto out;
 		}
 	}
 
 	mutex_lock(&g_es9218_priv->power_lock);
 
-	/* Load the received data into the custom filter */
-	if(filter_data[0] >= 0 && filter_data[0] <= 7) /* Load filter shape config */
-		es9218_sabre_custom_ft[3].shape    = filter_data[0];
-	if(filter_data[1] == 0 || filter_data[1] == 1) /* Copy filter symmetry config */
-		es9218_sabre_custom_ft[3].symmetry = filter_data[1];
-	for(i = 0; i < 14; i++) {
-			/* 
-			 * Load stage 2 coefficients, totaling 14 data points. The last two datapoints are 
-			 * always zero according to ES9218/P's Official Datasheet.
-			 */
-		es9218_sabre_custom_ft[3].stage2_coeff[i] = filter_data[i+2];
+	if (!es9218_stage1_saved) {
+		memcpy(es9218_stage1_stock, cf->stage1_coeff, sizeof(es9218_stage1_stock));
+		es9218_stage1_saved = true;
 	}
-		/* 
-		 * Stage 1 coefficients aren't needed... stage 2 seems to override them or at least
-		 * significantly impact the results from stage 1, and i really doubt it's
-		 * even possible to translate 128 data points into a UI that's both accurate and
-		 * user-friendly. That's why stage 1 isn't read from, nor written to.
-		 *
-		 * This also reduces ESS's sysfs memory usage by quite a bit, and makes sysfs calls
-		 * that read or write to the custom filter a bit faster as well.
-		 */
+	if (filter_data[0] >= 0 && filter_data[0] <= 7) // ignored by the chip in custom mode
+		cf->shape = filter_data[0];
+	if (filter_data[1] == 0 || filter_data[1] == 1)
+		cf->symmetry = filter_data[1];
+	for (i = 0; i < 14; i++) // stage 2 coefficients 14 and 15 stay zero
+		cf->stage2_coeff[i] = filter_data[i + 2];
+	if (n == CUSTOM_FILTER_HEADER) {
+		memcpy(cf->stage1_coeff, es9218_stage1_stock, sizeof(es9218_stage1_stock));
+	} else {
+		memset(cf->stage1_coeff, 0, sizeof(cf->stage1_coeff));
+		memcpy(cf->stage1_coeff, filter_data + CUSTOM_FILTER_HEADER,
+		       (n - CUSTOM_FILTER_HEADER) * sizeof(int));
+	}
 
 	/* Reprogram only if the custom filter is in use; selecting it later programs it */
 	if (es9218_sysfs_is_hifi() && g_sabre_cf_num == 3)
 		es9218_sabre_cfg_custom_filter(&es9218_sabre_custom_ft[g_sabre_cf_num]);
 
 	mutex_unlock(&g_es9218_priv->power_lock);
-
-	return count;
+	ret = count;
+out:
+	kfree(received_data);
+	kfree(filter_data);
+	return ret;
 }
+
+/* shape,symmetry,c0..c13,s0..s127 of the custom filter (slot 3), whichever filter is selected */
 static ssize_t get_forced_ess_custom_filter(struct device *dev,
                    struct device_attribute *attr,
                    char *buf) {
-	char send_data[MAX_FILTER_STRING_SIZE];
-	char tempbuf[10]; /* There will never be an element on the filter data that takes more than 9 chars */
-	int i,j, written = 0;
+	struct sabre_custom_filter *cf = &es9218_sabre_custom_ft[3];
+	int i, len;
 
-	memset(send_data, 0, sizeof(send_data));
-
-		/* 
-		 * NOTE: Here we don't need to have the "correct" filter selected on the panel,
-		 * we're just reading data from the custom filter which is always 'es9218_sabre_custom_ft[3]'
-		 */
-
-	for (i = 0; i < MAX_FILTER_DATA_SIZE; i++){
-		/* Copy filter shape config */
-		memset(tempbuf, 0, sizeof(tempbuf));
-		if(i == 0)
-			sprintf(tempbuf, "%d", (int) es9218_sabre_custom_ft[3].shape);
-		/* Copy filter symmetry config */
-		else if (i == 1)
-			sprintf(tempbuf, "%d", (int) es9218_sabre_custom_ft[3].symmetry);
-		/* Copy stage 2 coefficients */
-		else if (i >= 2 && i < 16)
-			sprintf(tempbuf, "%d", es9218_sabre_custom_ft[3].stage2_coeff[i-2]);
-		/* Copy stage 1 coefficients (NOT USED) */
-		//else if (i >= 16 && i < 144)
-		//	sprintf(tempbuf, "%d", es9218_sabre_custom_ft[3].stage1_coeff[i-16]);
-
-		for(j = 0; j < 10; j++)
-		{
-			if(tempbuf[j] == '\0') 
-				break;
-
-			send_data[written] = tempbuf[j];
-			written++;
-		}
-
-		/* Add a comma after each element, except for the last element on the filter's data struct */
-		if (i < MAX_FILTER_DATA_SIZE - 1) {
-			send_data[written] = ',';
-			written++;
-		}
-	}
-
-	return sprintf(buf, "%s\n", send_data);
+	len = scnprintf(buf, PAGE_SIZE, "%d,%d", (int) cf->shape, (int) cf->symmetry);
+	for (i = 0; i < 14; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, ",%d", cf->stage2_coeff[i]);
+	for (i = 0; i < 128; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, ",%d", cf->stage1_coeff[i]);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	return len;
 }
 static DEVICE_ATTR(ess_custom_filter, S_IWUSR|S_IRUGO, get_forced_ess_custom_filter, set_forced_ess_custom_filter);
 
