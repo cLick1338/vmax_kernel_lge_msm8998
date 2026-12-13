@@ -2493,6 +2493,9 @@ static void msm_isp_input_enable(struct vfe_device *vfe_dev,
 		/* activate the input since it is deactivated */
 		axi_data->src_info[i].frame_id = 0;
 		vfe_dev->irq_sof_id = 0;
+		/* a late request cut off by the last stop would drop every request */
+		if (i == VFE_PIX_0)
+			vfe_dev->isp_page->drop_reconfig = 0;
 		if (axi_data->src_info[i].input_mux != EXTERNAL_READ)
 			axi_data->src_info[i].active = 1;
 		if (i >= VFE_RAW_0 && sync_frame_id_src) {
